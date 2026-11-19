@@ -89,8 +89,8 @@ class SlackCanvasClient:
         if not canvas_id:
             raise RuntimeError("Slack Canvas API did not return a canvas ID")
         await self._grant_channel_access(canvas_id, meeting.channel_id)
-        if not canvas_url and self._team_id:
-            canvas_url = f"https://app.slack.com/docs/{self._team_id}/{canvas_id}"
+        if not canvas_url:
+            canvas_url = await self._fallback_url(canvas_id)
         return CanvasReference(canvas_id=canvas_id, canvas_url=canvas_url)
 
     async def append_for_meeting(
@@ -111,9 +111,25 @@ class SlackCanvasClient:
                 ],
             },
         )
-        if not canvas_url and self._team_id:
-            canvas_url = f"https://app.slack.com/docs/{self._team_id}/{canvas_id}"
+        if not canvas_url:
+            canvas_url = await self._fallback_url(canvas_id)
         return CanvasReference(canvas_id=canvas_id, canvas_url=canvas_url)
+
+    async def _fallback_url(self, canvas_id: str) -> str | None:
+        """Build canvas URL on the workspace domain (auth.test), else configured team ID."""
+        team_id = self._team_id
+        base = "https://app.slack.com"
+        try:
+            auth = await self._client.auth_test()
+            workspace_url = _string_or_none(auth.get("url"))
+            if workspace_url:
+                base = workspace_url.rstrip("/")
+            team_id = _string_or_none(auth.get("team_id")) or team_id
+        except Exception:  # noqa: BLE001 - URL is best-effort
+            pass
+        if not team_id:
+            return None
+        return f"{base}/docs/{team_id}/{canvas_id}"
 
     async def _grant_channel_access(self, canvas_id: str, channel_id: str) -> None:
         await self._client.api_call(
