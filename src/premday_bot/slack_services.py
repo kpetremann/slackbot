@@ -102,10 +102,10 @@ class SlackCanvasClient:
                 "canvas_id": canvas_id,
                 "changes": [
                     {
-                        "operation": "insert_at_end",
+                        "operation": "insert_at_start",
                         "document_content": {
                             "type": "markdown",
-                            "markdown": "\n\n---\n\n" + canvas_markdown(meeting),
+                            "markdown": canvas_markdown(meeting) + "\n\n---\n\n",
                         },
                     }
                 ],
