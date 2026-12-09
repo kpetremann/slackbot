@@ -115,6 +115,33 @@ class SlackCanvasClient:
             canvas_url = await self._fallback_url(canvas_id)
         return CanvasReference(canvas_id=canvas_id, canvas_url=canvas_url)
 
+    async def replace_heading(self, *, canvas_id: str, old_heading: str, new_heading: str) -> bool:
+        """Replace the meeting's level-1 heading. Returns False when it cannot be found."""
+        response = await self._client.api_call(
+            "canvases.sections.lookup",
+            json={
+                "canvas_id": canvas_id,
+                "criteria": {"section_types": ["h1"], "contains_text": old_heading},
+            },
+        )
+        sections = response.get("sections") or []
+        if not sections:
+            return False
+        await self._client.api_call(
+            "canvases.edit",
+            json={
+                "canvas_id": canvas_id,
+                "changes": [
+                    {
+                        "operation": "replace",
+                        "section_id": sections[0]["id"],
+                        "document_content": {"type": "markdown", "markdown": f"# {new_heading}"},
+                    }
+                ],
+            },
+        )
+        return True
+
     async def _fallback_url(self, canvas_id: str) -> str | None:
         """Build canvas URL on the workspace domain (auth.test), else configured team ID."""
         team_id = self._team_id
@@ -170,7 +197,7 @@ class SlackPublisher:
             raise RuntimeError("Slack did not return a message timestamp")
         return ts
 
-    async def update_rsvp(self, meeting: Meeting, *, rsvp_counts: dict[str, int]) -> None:
+    async def update_meeting(self, meeting: Meeting, *, rsvp_counts: dict[str, int]) -> None:
         if not meeting.message_ts:
             return
         from premday_bot.slack_views import meeting_message
@@ -185,6 +212,16 @@ class SlackPublisher:
             ts=meeting.message_ts,
             text=text,
             blocks=blocks,
+        )
+
+    async def post_thread_reply(self, meeting: Meeting, *, text: str) -> None:
+        if not meeting.message_ts:
+            return
+        await self._client.chat_postMessage(
+            channel=meeting.channel_id,
+            thread_ts=meeting.message_ts,
+            text=text,
+            reply_broadcast=True,
         )
 
     async def post_ephemeral(

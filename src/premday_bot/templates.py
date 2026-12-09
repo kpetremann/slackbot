@@ -19,7 +19,7 @@ def format_meeting_time(meeting: Meeting) -> str:
 
 
 def canvas_markdown(meeting: Meeting) -> str:
-    return f"""# {meeting.starts_at:%Y-%m-%d} — {meeting.title}
+    return f"""# {canvas_heading(meeting)}
 
 ## Meeting details
 
@@ -44,8 +44,24 @@ Add notes here during the meeting.
 """
 
 
+def canvas_heading(meeting: Meeting) -> str:
+    heading = f"{meeting.starts_at:%Y-%m-%d} — {meeting.title}"
+    return f"{heading} (cancelled)" if meeting.cancelled else heading
+
+
 def invitation_subject(meeting: Meeting) -> str:
-    return f"Invitation: {meeting.title} - {meeting.starts_at:%Y-%m-%d}"
+    prefix = "Updated invitation" if meeting.sequence else "Invitation"
+    return f"{prefix}: {meeting.title} - {meeting.starts_at:%Y-%m-%d}"
+
+
+def cancellation_subject(meeting: Meeting) -> str:
+    return f"Cancelled: {meeting.title} - {meeting.starts_at:%Y-%m-%d}"
+
+
+def cancellation_body(meeting: Meeting) -> str:
+    return f"""The Premday meeting "{meeting.title}" planned for {format_meeting_time(meeting)}
+has been cancelled.
+"""
 
 
 def invitation_body(meeting: Meeting) -> str:
@@ -90,7 +106,9 @@ def invitation_html(meeting: Meeting) -> str:
 """
 
 
-def calendar_invite(meeting: Meeting, recipient: str, organizer: str) -> str:
+def calendar_invite(
+    meeting: Meeting, recipient: str, organizer: str, *, method: str = "REQUEST"
+) -> str:
     timestamp = _ics_datetime(datetime.now(UTC))
     starts_at = _ics_datetime(meeting.starts_at.astimezone(UTC))
     ends_at = _ics_datetime(meeting.ends_at.astimezone(UTC))
@@ -103,9 +121,11 @@ def calendar_invite(meeting: Meeting, recipient: str, organizer: str) -> str:
         "VERSION:2.0",
         "PRODID:-//Premday//Premday Bot//EN",
         "CALSCALE:GREGORIAN",
-        "METHOD:REQUEST",
+        f"METHOD:{method}",
         "BEGIN:VEVENT",
         f"UID:{meeting.id}@premday",
+        f"SEQUENCE:{meeting.sequence}",
+        f"STATUS:{'CANCELLED' if method == 'CANCEL' else 'CONFIRMED'}",
         f"DTSTAMP:{timestamp}",
         f"DTSTART:{starts_at}",
         f"DTEND:{ends_at}",
@@ -113,7 +133,11 @@ def calendar_invite(meeting: Meeting, recipient: str, organizer: str) -> str:
         f"DESCRIPTION:{description}",
         f"LOCATION:{_escape_ics_text(meeting.proton_meet_url)}",
         f"ORGANIZER;CN=Premday:mailto:{_email_address(organizer)}",
-        f"ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{recipient}",
+        (
+            f"ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:{recipient}"
+            if method == "CANCEL"
+            else f"ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{recipient}"
+        ),
         "END:VEVENT",
         "END:VCALENDAR",
     ]
@@ -133,6 +157,22 @@ def build_invitation_email(meeting: Meeting, sender: str, recipient: str) -> Ema
         calendar_invite(meeting, recipient=recipient, organizer=sender),
         subtype="calendar",
         params={"method": "REQUEST", "name": "invite.ics"},
+    )
+    return message
+
+
+def build_cancellation_email(meeting: Meeting, sender: str, recipient: str) -> EmailMessage:
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = recipient
+    message["Subject"] = cancellation_subject(meeting)
+    message["Date"] = format_datetime(datetime.now(UTC))
+    message["Message-ID"] = make_msgid(domain="premday")
+    message.set_content(cancellation_body(meeting))
+    message.add_alternative(
+        calendar_invite(meeting, recipient=recipient, organizer=sender, method="CANCEL"),
+        subtype="calendar",
+        params={"method": "CANCEL", "name": "cancel.ics"},
     )
     return message
 

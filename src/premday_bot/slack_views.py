@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from premday_bot.models import Meeting
 from premday_bot.templates import format_meeting_time
@@ -10,6 +11,11 @@ from premday_bot.templates import format_meeting_time
 SCHEDULE_CALLBACK_ID = "schedule_premday_meeting"
 RECEIVE_INVITATION_ACTION_ID = "receive_invitation"
 SHOW_RSVPS_ACTION_ID = "show_rsvps"
+MEETING_MENU_ACTION_ID = "meeting_menu"
+RESCHEDULE_CALLBACK_ID = "reschedule_premday_meeting"
+CANCEL_CALLBACK_ID = "cancel_premday_meeting"
+RESCHEDULE_OPTION = "reschedule"
+CANCEL_OPTION = "cancel"
 
 
 def schedule_modal(
@@ -37,42 +43,11 @@ def schedule_modal(
                     "initial_value": "Premday usergroup meeting",
                 },
             },
-            {
-                "type": "input",
-                "block_id": "date",
-                "label": {"type": "plain_text", "text": "Date (your local date)"},
-                "element": {
-                    "type": "datepicker",
-                    "action_id": "value",
-                    "initial_date": default_start.date().isoformat(),
-                },
-            },
-            {
-                "type": "input",
-                "block_id": "time",
-                "label": {
-                    "type": "plain_text",
-                    "text": f"Time (your local time, {timezone_name})",
-                },
-                "element": {
-                    "type": "timepicker",
-                    "action_id": "value",
-                    "initial_time": default_start.strftime("%H:%M"),
-                },
-            },
-            {
-                "type": "input",
-                "block_id": "duration",
-                "label": {"type": "plain_text", "text": "Duration in minutes"},
-                "element": {
-                    "type": "number_input",
-                    "action_id": "value",
-                    "is_decimal_allowed": False,
-                    "initial_value": str(default_duration_minutes),
-                    "min_value": "15",
-                    "max_value": "480",
-                },
-            },
+            *_when_blocks(
+                start=default_start,
+                duration_minutes=default_duration_minutes,
+                timezone_name=timezone_name,
+            ),
             {
                 "type": "input",
                 "block_id": "proton_url",
@@ -86,6 +61,70 @@ def schedule_modal(
                     },
                 },
             },
+        ],
+    }
+
+
+def reschedule_modal(*, meeting: Meeting, timezone_name: str) -> dict[str, object]:
+    return {
+        "type": "modal",
+        "callback_id": RESCHEDULE_CALLBACK_ID,
+        "title": {"type": "plain_text", "text": "Change date"},
+        "submit": {"type": "plain_text", "text": "Save and notify"},
+        "close": {"type": "plain_text", "text": "Back"},
+        "private_metadata": json.dumps({"meeting_id": meeting.id, "timezone": timezone_name}),
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"*{_escape_mrkdwn(meeting.title)}*\n"
+                        f"Currently {format_meeting_time(meeting)}"
+                    ),
+                },
+            },
+            *_when_blocks(
+                start=meeting.starts_at.astimezone(ZoneInfo(timezone_name)),
+                duration_minutes=meeting.duration_minutes,
+                timezone_name=timezone_name,
+            ),
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": (
+                            "Everyone invited gets an updated calendar invitation, "
+                            "and RSVP counts restart from zero."
+                        ),
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def cancel_modal(*, meeting: Meeting) -> dict[str, object]:
+    return {
+        "type": "modal",
+        "callback_id": CANCEL_CALLBACK_ID,
+        "title": {"type": "plain_text", "text": "Cancel meeting"},
+        "submit": {"type": "plain_text", "text": "Cancel meeting"},
+        "close": {"type": "plain_text", "text": "Keep meeting"},
+        "private_metadata": json.dumps({"meeting_id": meeting.id}),
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"Cancel *{_escape_mrkdwn(meeting.title)}* on "
+                        f"{format_meeting_time(meeting)}?\n\n"
+                        "Everyone invited gets a calendar cancellation. This can't be undone."
+                    ),
+                },
+            }
         ],
     }
 
@@ -111,6 +150,9 @@ def meeting_message(
         *canvas_fields,
     ]
 
+    if meeting.cancelled:
+        return _cancelled_meeting_message(meeting)
+
     text = f"{meeting.title} is scheduled for {format_meeting_time(meeting)}."
     elements: list[dict[str, object]] = [
         {
@@ -131,6 +173,20 @@ def meeting_message(
             "action_id": RECEIVE_INVITATION_ACTION_ID,
             "value": meeting.id,
             "style": "primary",
+        },
+        {
+            "type": "overflow",
+            "action_id": MEETING_MENU_ACTION_ID,
+            "options": [
+                {
+                    "text": {"type": "plain_text", "text": "Change date"},
+                    "value": f"{RESCHEDULE_OPTION}:{meeting.id}",
+                },
+                {
+                    "text": {"type": "plain_text", "text": "Cancel meeting"},
+                    "value": f"{CANCEL_OPTION}:{meeting.id}",
+                },
+            ],
         },
     ]
     if meeting.canvas_url:
@@ -167,3 +223,72 @@ def meeting_message(
         },
     ]
     return text, blocks
+
+
+def _cancelled_meeting_message(meeting: Meeting) -> tuple[str, list[dict[str, Any]]]:
+    when = format_meeting_time(meeting)
+    text = f"{meeting.title} on {when} is cancelled."
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "header",
+            "text": {"type": "plain_text", "text": f"Cancelled: {meeting.title}"},
+        },
+        {"type": "section", "text": {"type": "mrkdwn", "text": f"~{when}~"}},
+        {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": "This meeting is cancelled. Invitees received a calendar cancellation.",
+                }
+            ],
+        },
+    ]
+    return text, blocks
+
+
+def _when_blocks(
+    *, start: datetime, duration_minutes: int, timezone_name: str
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "input",
+            "block_id": "date",
+            "label": {"type": "plain_text", "text": "Date (your local date)"},
+            "element": {
+                "type": "datepicker",
+                "action_id": "value",
+                "initial_date": start.date().isoformat(),
+            },
+        },
+        {
+            "type": "input",
+            "block_id": "time",
+            "label": {
+                "type": "plain_text",
+                "text": f"Time (your local time, {timezone_name})",
+            },
+            "element": {
+                "type": "timepicker",
+                "action_id": "value",
+                "initial_time": start.strftime("%H:%M"),
+            },
+        },
+        {
+            "type": "input",
+            "block_id": "duration",
+            "label": {"type": "plain_text", "text": "Duration in minutes"},
+            "element": {
+                "type": "number_input",
+                "action_id": "value",
+                "is_decimal_allowed": False,
+                "initial_value": str(duration_minutes),
+                "min_value": "15",
+                "max_value": "480",
+            },
+        },
+    ]
+
+
+def _escape_mrkdwn(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

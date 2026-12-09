@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import uuid4
 
 from premday_bot.mailer import InvitationMailer, SendSummary
 from premday_bot.models import Meeting
 from premday_bot.slack_services import SlackCanvasClient, SlackDirectory, SlackPublisher
 from premday_bot.storage import MeetingStore
+from premday_bot.templates import canvas_heading, format_meeting_time
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -62,28 +67,113 @@ class MeetingOrganizer:
         meeting = self._store.set_message_ts(meeting.id, message_ts)
         return ScheduleResult(meeting=meeting, email_summary=email_summary)
 
-    async def record_rsvp(self, *, meeting_id: str, attendee_email: str, response: str) -> Meeting:
-        if not self._store.set_rsvp(meeting_id, attendee_email, response):
-            raise KeyError(meeting_id)
+    async def record_rsvp(
+        self, *, meeting_id: str, attendee_email: str, response: str, sequence: int = 0
+    ) -> Meeting:
         meeting = self._store.get(meeting_id)
         if meeting is None:
             raise KeyError(meeting_id)
+        if meeting.cancelled or sequence < meeting.sequence:
+            raise StaleReplyError(meeting_id)
+        if not self._store.set_rsvp(meeting_id, attendee_email, response):
+            raise KeyError(meeting_id)
         if meeting.message_ts:
-            await self._publisher.update_rsvp(
+            await self._publisher.update_meeting(
                 meeting,
                 rsvp_counts=self._store.rsvp_counts(meeting_id),
             )
         return meeting
 
-    async def send_invitation_to_user(self, *, meeting_id: str, user_id: str) -> None:
+    async def reschedule(
+        self,
+        *,
+        meeting_id: str,
+        starts_at: datetime,
+        duration_minutes: int,
+        timezone: str,
+    ) -> ScheduleResult:
+        previous = self._active_meeting(meeting_id)
+        meeting = previous.rescheduled(
+            starts_at=starts_at, duration_minutes=duration_minutes, timezone=timezone
+        )
+        self._store.save(meeting)
+        # Calendar clients reset attendance when the time changes, so the counts restart too.
+        self._store.clear_rsvps(meeting_id)
+
+        email_summary = await asyncio.to_thread(
+            self._mailer.send_many, self._store.invited_attendees(meeting_id), meeting
+        )
+        await self._publisher.update_meeting(
+            meeting, rsvp_counts=self._store.rsvp_counts(meeting_id)
+        )
+        await self._publisher.post_thread_reply(
+            meeting,
+            text=(
+                f"*{meeting.title}* moved from {format_meeting_time(previous)} "
+                f"to *{format_meeting_time(meeting)}*. Updated invitations were sent; "
+                "please answer again."
+            ),
+        )
+        await self._update_canvas_heading(previous, meeting)
+        return ScheduleResult(meeting=meeting, email_summary=email_summary)
+
+    async def cancel(self, *, meeting_id: str) -> ScheduleResult:
+        previous = self._active_meeting(meeting_id)
+        meeting = previous.as_cancelled()
+        self._store.save(meeting)
+
+        email_summary = await asyncio.to_thread(
+            self._mailer.send_cancellations, self._store.invited_attendees(meeting_id), meeting
+        )
+        await self._publisher.update_meeting(
+            meeting, rsvp_counts=self._store.rsvp_counts(meeting_id)
+        )
+        await self._publisher.post_thread_reply(
+            meeting,
+            text=f"*{meeting.title}* on {format_meeting_time(meeting)} is cancelled.",
+        )
+        await self._update_canvas_heading(previous, meeting)
+        return ScheduleResult(meeting=meeting, email_summary=email_summary)
+
+    def _active_meeting(self, meeting_id: str) -> Meeting:
         meeting = self._store.get(meeting_id)
         if meeting is None:
             raise KeyError(meeting_id)
+        if meeting.cancelled:
+            raise MeetingCancelledError(meeting_id)
+        return meeting
+
+    async def _update_canvas_heading(self, previous: Meeting, meeting: Meeting) -> None:
+        if not meeting.canvas_id:
+            return
+        try:
+            async with self._canvas_lock:
+                found = await self._canvas_client.replace_heading(
+                    canvas_id=meeting.canvas_id,
+                    old_heading=canvas_heading(previous),
+                    new_heading=canvas_heading(meeting),
+                )
+        except Exception:
+            LOGGER.exception("Could not update the Canvas heading for meeting %s", meeting.id)
+            return
+        if not found:
+            LOGGER.warning("Canvas heading for meeting %s was not found", meeting.id)
+
+    async def send_invitation_to_user(self, *, meeting_id: str, user_id: str) -> None:
+        meeting = self._active_meeting(meeting_id)
         email = await self._directory.user_email(user_id)
         if not email:
             raise RuntimeError("No email address is available for this Slack user")
         await asyncio.to_thread(self._mailer.send_one, email, meeting)
         self._store.add_invited_attendees(meeting_id, [email])
+
+
+class MeetingCancelledError(Exception):
+    """The meeting was cancelled and can no longer change."""
+
+
+class StaleReplyError(Exception):
+    """A calendar reply targets a cancelled meeting or an outdated version of it."""
 
 
 def new_meeting_id() -> str:

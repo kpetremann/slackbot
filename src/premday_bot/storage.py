@@ -40,7 +40,9 @@ class MeetingStore:
                     canvas_id TEXT,
                     canvas_url TEXT,
                     message_ts TEXT,
-                    invitation_count INTEGER NOT NULL DEFAULT 0
+                    invitation_count INTEGER NOT NULL DEFAULT 0,
+                    sequence INTEGER NOT NULL DEFAULT 0,
+                    cancelled INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -50,6 +52,14 @@ class MeetingStore:
             if "invitation_count" not in columns:
                 connection.execute(
                     "ALTER TABLE meetings ADD COLUMN invitation_count INTEGER NOT NULL DEFAULT 0"
+                )
+            if "sequence" not in columns:
+                connection.execute(
+                    "ALTER TABLE meetings ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0"
+                )
+            if "cancelled" not in columns:
+                connection.execute(
+                    "ALTER TABLE meetings ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0"
                 )
             connection.execute(
                 """
@@ -78,9 +88,10 @@ class MeetingStore:
                 """
                 INSERT INTO meetings (
                     id, channel_id, creator_user_id, title, starts_at, timezone, duration_minutes,
-                    proton_meet_url, canvas_id, canvas_url, message_ts, invitation_count
+                    proton_meet_url, canvas_id, canvas_url, message_ts, invitation_count,
+                    sequence, cancelled
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     channel_id = excluded.channel_id,
                     creator_user_id = excluded.creator_user_id,
@@ -92,7 +103,9 @@ class MeetingStore:
                     canvas_id = excluded.canvas_id,
                     canvas_url = excluded.canvas_url,
                     message_ts = excluded.message_ts,
-                    invitation_count = excluded.invitation_count
+                    invitation_count = excluded.invitation_count,
+                    sequence = excluded.sequence,
+                    cancelled = excluded.cancelled
                 """,
                 _meeting_to_row(meeting),
             )
@@ -157,6 +170,19 @@ class MeetingStore:
                 [(meeting_id, email.strip().lower()) for email in attendee_emails if email.strip()],
             )
 
+    def invited_attendees(self, meeting_id: str) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT attendee_email FROM meeting_attendees "
+                "WHERE meeting_id = ? ORDER BY attendee_email",
+                (meeting_id,),
+            )
+            return [row["attendee_email"] for row in rows]
+
+    def clear_rsvps(self, meeting_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM meeting_rsvps WHERE meeting_id = ?", (meeting_id,))
+
     def rsvp_counts(self, meeting_id: str) -> dict[str, int]:
         counts = {"accepted": 0, "tentative": 0, "declined": 0}
         with self._connect() as connection:
@@ -195,6 +221,8 @@ def _meeting_to_row(meeting: Meeting) -> tuple[object, ...]:
         meeting.canvas_url,
         meeting.message_ts,
         meeting.invitation_count,
+        meeting.sequence,
+        int(meeting.cancelled),
     )
 
 
@@ -212,6 +240,8 @@ def _row_to_meeting(row: sqlite3.Row) -> Meeting:
         canvas_url=row["canvas_url"],
         message_ts=row["message_ts"],
         invitation_count=row["invitation_count"],
+        sequence=row["sequence"],
+        cancelled=bool(row["cancelled"]),
     )
 
 

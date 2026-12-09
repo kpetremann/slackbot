@@ -18,6 +18,8 @@ class Meeting:
     canvas_url: str | None = None
     message_ts: str | None = None
     invitation_count: int = 0
+    sequence: int = 0
+    cancelled: bool = False
 
     @property
     def ends_at(self) -> datetime:
@@ -31,3 +33,17 @@ class Meeting:
 
     def with_invitation_count(self, invitation_count: int) -> Meeting:
         return replace(self, invitation_count=invitation_count)
+
+    def rescheduled(
+        self, *, starts_at: datetime, duration_minutes: int, timezone: str
+    ) -> Meeting:
+        return replace(
+            self,
+            starts_at=starts_at,
+            duration_minutes=duration_minutes,
+            timezone=timezone,
+            sequence=self.sequence + 1,
+        )
+
+    def as_cancelled(self) -> Meeting:
+        return replace(self, cancelled=True, sequence=self.sequence + 1)
