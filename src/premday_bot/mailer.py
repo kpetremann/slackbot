@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import smtplib
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from email.message import EmailMessage
 
 from premday_bot.config import Settings
 from premday_bot.models import Meeting
-from premday_bot.templates import build_invitation_email
+from premday_bot.templates import build_cancellation_email, build_invitation_email
+
+MessageBuilder = Callable[[Meeting, str, str], EmailMessage]
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,14 @@ class InvitationMailer:
         self._settings = settings
 
     def send_many(self, recipients: Iterable[str], meeting: Meeting) -> SendSummary:
+        return self._send_all(recipients, meeting, build_invitation_email)
+
+    def send_cancellations(self, recipients: Iterable[str], meeting: Meeting) -> SendSummary:
+        return self._send_all(recipients, meeting, build_cancellation_email)
+
+    def _send_all(
+        self, recipients: Iterable[str], meeting: Meeting, build: MessageBuilder
+    ) -> SendSummary:
         unique_recipients = sorted(set(recipients))
         if not unique_recipients:
             return SendSummary(sent=0, failed={})
@@ -34,7 +44,7 @@ class InvitationMailer:
             with self._smtp_session() as smtp:
                 for recipient in unique_recipients:
                     try:
-                        message = self._build_message(meeting, recipient)
+                        message = self._build_message(meeting, recipient, build)
                         smtp.send_message(message)
                     except Exception as error:
                         failed[recipient] = str(error)
@@ -47,16 +57,14 @@ class InvitationMailer:
 
     def send_one(self, recipient: str, meeting: Meeting) -> None:
         with self._smtp_session() as smtp:
-            smtp.send_message(self._build_message(meeting, recipient))
+            smtp.send_message(self._build_message(meeting, recipient, build_invitation_email))
 
-    def _build_message(self, meeting: Meeting, recipient: str) -> EmailMessage:
+    def _build_message(
+        self, meeting: Meeting, recipient: str, build: MessageBuilder
+    ) -> EmailMessage:
         if not self._settings.smtp_host or not self._settings.email_from:
             raise RuntimeError("SMTP_HOST and PREMDAY_EMAIL_FROM must be configured")
-        return build_invitation_email(
-            meeting,
-            sender=self._settings.email_from,
-            recipient=recipient,
-        )
+        return build(meeting, self._settings.email_from, recipient)
 
     @contextmanager
     def _smtp_session(self) -> Generator[smtplib.SMTP | smtplib.SMTP_SSL]:

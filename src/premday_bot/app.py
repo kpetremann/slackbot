@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from email.utils import parseaddr
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -16,13 +17,25 @@ from premday_bot.config import Settings
 from premday_bot.dates import combine_local_date_time, default_meeting_start
 from premday_bot.mailer import InvitationMailer
 from premday_bot.models import Meeting
-from premday_bot.organizer import MeetingOrganizer, new_meeting_id
+from premday_bot.organizer import (
+    MeetingCancelledError,
+    MeetingOrganizer,
+    StaleReplyError,
+    new_meeting_id,
+)
 from premday_bot.rsvp_mail import RSVPTransferServer, parse_calendar_replies
 from premday_bot.slack_services import SlackCanvasClient, SlackDirectory, SlackPublisher
 from premday_bot.slack_views import (
+    CANCEL_CALLBACK_ID,
+    CANCEL_OPTION,
+    MEETING_MENU_ACTION_ID,
     RECEIVE_INVITATION_ACTION_ID,
+    RESCHEDULE_CALLBACK_ID,
+    RESCHEDULE_OPTION,
     SCHEDULE_CALLBACK_ID,
     SHOW_RSVPS_ACTION_ID,
+    cancel_modal,
+    reschedule_modal,
     schedule_modal,
 )
 from premday_bot.storage import MeetingStore
@@ -49,15 +62,7 @@ def build_app(settings: Settings | None = None) -> AsyncApp:
     async def handle_schedule_command(ack, body, client: AsyncWebClient, logger) -> None:
         await ack()
         channel_id = body["channel_id"]
-        timezone_name = runtime.settings.timezone
-        try:
-            response = await client.users_info(user=body["user_id"])
-            user_timezone = response.get("user", {}).get("tz")
-            if isinstance(user_timezone, str):
-                ZoneInfo(user_timezone)
-                timezone_name = user_timezone
-        except Exception:
-            logger.warning("Could not read creator timezone; using configured timezone")
+        timezone_name = await _user_timezone(client, body["user_id"], runtime.settings.timezone)
         default_start = default_meeting_start(
             timezone_name,
             runtime.settings.default_hour,
@@ -174,7 +179,138 @@ def build_app(settings: Settings | None = None) -> AsyncApp:
                 text="I could not load the RSVP list. Check the bot logs for details.",
             )
 
+    @app.action(MEETING_MENU_ACTION_ID)
+    async def handle_meeting_menu(ack, body, action, client: AsyncWebClient, logger) -> None:
+        await ack()
+        channel_id = body["channel"]["id"]
+        user_id = body["user"]["id"]
+        option, _, meeting_id = action["selected_option"]["value"].partition(":")
+        meeting = runtime.store.get(meeting_id)
+        publisher = SlackPublisher(client)
+        if meeting is None or meeting.cancelled:
+            await publisher.post_ephemeral(
+                channel_id=channel_id,
+                user_id=user_id,
+                text="This meeting no longer exists or is already cancelled.",
+            )
+            return
+        if user_id != meeting.creator_user_id:
+            await publisher.post_ephemeral(
+                channel_id=channel_id,
+                user_id=user_id,
+                text=(
+                    f"Only <@{meeting.creator_user_id}>, who scheduled this meeting, "
+                    "can change it."
+                ),
+            )
+            return
+
+        if option == RESCHEDULE_OPTION:
+            timezone_name = await _user_timezone(
+                client, user_id, meeting.timezone or runtime.settings.timezone
+            )
+            view = reschedule_modal(meeting=meeting, timezone_name=timezone_name)
+        elif option == CANCEL_OPTION:
+            view = cancel_modal(meeting=meeting)
+        else:
+            logger.warning("Unknown meeting menu option %r", option)
+            return
+        await client.views_open(trigger_id=body["trigger_id"], view=view)
+
+    @app.view(RESCHEDULE_CALLBACK_ID)
+    async def handle_reschedule_submission(
+        ack, body, view, client: AsyncWebClient, logger
+    ) -> None:
+        metadata = json.loads(view["private_metadata"])
+        timezone_name = metadata["timezone"]
+        errors = _validate_when(view)
+        starts_at = None
+        if not errors:
+            starts_at = _starts_at_from_view(view, timezone_name)
+            if starts_at <= datetime.now(UTC):
+                errors["date"] = "Pick a date and time in the future."
+        if errors or starts_at is None:
+            await ack(response_action="errors", errors=errors)
+            return
+
+        await ack()
+        user_id = body["user"]["id"]
+        meeting = runtime.store.get(metadata["meeting_id"])
+        if meeting is None or user_id != meeting.creator_user_id:
+            return
+        publisher = SlackPublisher(client)
+        try:
+            result = await _organizer(runtime, client).reschedule(
+                meeting_id=meeting.id,
+                starts_at=starts_at,
+                duration_minutes=_duration_from_view(view),
+                timezone=timezone_name,
+            )
+        except MeetingCancelledError:
+            await publisher.post_ephemeral(
+                channel_id=meeting.channel_id,
+                user_id=user_id,
+                text="This meeting is already cancelled.",
+            )
+            return
+        except Exception:
+            logger.exception("Failed to reschedule Premday meeting")
+            await publisher.post_ephemeral(
+                channel_id=meeting.channel_id,
+                user_id=user_id,
+                text="I could not change the meeting date. Check the bot logs for details.",
+            )
+            return
+        await _report_failed_emails(publisher, result.meeting, user_id, result.email_summary.failed)
+
+    @app.view(CANCEL_CALLBACK_ID)
+    async def handle_cancel_submission(ack, body, view, client: AsyncWebClient, logger) -> None:
+        await ack()
+        user_id = body["user"]["id"]
+        meeting = runtime.store.get(json.loads(view["private_metadata"])["meeting_id"])
+        if meeting is None or user_id != meeting.creator_user_id:
+            return
+        publisher = SlackPublisher(client)
+        try:
+            result = await _organizer(runtime, client).cancel(meeting_id=meeting.id)
+        except MeetingCancelledError:
+            return
+        except Exception:
+            logger.exception("Failed to cancel Premday meeting")
+            await publisher.post_ephemeral(
+                channel_id=meeting.channel_id,
+                user_id=user_id,
+                text="I could not cancel the meeting. Check the bot logs for details.",
+            )
+            return
+        await _report_failed_emails(publisher, result.meeting, user_id, result.email_summary.failed)
+
     return app
+
+
+async def _user_timezone(client: AsyncWebClient, user_id: str, fallback: str) -> str:
+    try:
+        response = await client.users_info(user=user_id)
+        user_timezone = response.get("user", {}).get("tz")
+        if isinstance(user_timezone, str):
+            ZoneInfo(user_timezone)
+            return user_timezone
+    except Exception:
+        LOGGER.warning("Could not read user timezone; using %s", fallback)
+    return fallback
+
+
+async def _report_failed_emails(
+    publisher: SlackPublisher, meeting: Meeting, user_id: str, failed: dict[str, str]
+) -> None:
+    if not failed:
+        return
+    LOGGER.warning("Failed emails for meeting %s: %s", meeting.id, failed)
+    await publisher.post_ephemeral(
+        channel_id=meeting.channel_id,
+        user_id=user_id,
+        text=f"{len(failed)} email(s) failed to send. Check the bot logs for details.",
+    )
 
 
 def run() -> None:
@@ -204,9 +340,12 @@ def run() -> None:
                             meeting_id=reply.meeting_id,
                             attendee_email=reply.attendee_email,
                             response=reply.response,
+                            sequence=reply.sequence,
                         )
                     except KeyError:
                         LOGGER.warning("Ignoring RSVP for unrecognized meeting or attendee")
+                    except StaleReplyError:
+                        LOGGER.info("Ignoring RSVP for cancelled or outdated meeting version")
                     else:
                         LOGGER.info("Recorded %s RSVP for meeting %s", reply.response, meeting.id)
 
@@ -299,18 +438,14 @@ def _meeting_from_view(
     timezone_name: str | None = None,
 ) -> Meeting:
     values = view["state"]["values"]
-    starts_at = combine_local_date_time(
-        values["date"]["value"]["selected_date"],
-        values["time"]["value"]["selected_time"],
-        timezone_name or settings.timezone,
-    )
+    starts_at = _starts_at_from_view(view, timezone_name or settings.timezone)
     return Meeting(
         id=new_meeting_id(),
         channel_id=channel_id,
         creator_user_id=creator_user_id,
         title=values["title"]["value"]["value"].strip(),
         starts_at=starts_at,
-        duration_minutes=int(values["duration"]["value"]["value"]),
+        duration_minutes=_duration_from_view(view),
         proton_meet_url=values["proton_url"]["value"]["value"].strip(),
         timezone=timezone_name or settings.timezone,
     )
@@ -321,15 +456,33 @@ def _validate_schedule_view(view: dict) -> dict[str, str]:
     errors: dict[str, str] = {}
     title = values["title"]["value"].get("value", "").strip()
     proton_url = values["proton_url"]["value"].get("value", "").strip()
-    duration = values["duration"]["value"].get("value", "").strip()
 
     if not title:
         errors["title"] = "Add a title."
     if not _is_https_url(proton_url):
         errors["proton_url"] = "Add a valid HTTPS Proton Meet link."
-    if not duration.isdigit() or int(duration) <= 0:
-        errors["duration"] = "Add a positive duration."
+    errors.update(_validate_when(view))
     return errors
+
+
+def _validate_when(view: dict) -> dict[str, str]:
+    duration = (view["state"]["values"]["duration"]["value"].get("value") or "").strip()
+    if not duration.isdigit() or int(duration) <= 0:
+        return {"duration": "Add a positive duration."}
+    return {}
+
+
+def _starts_at_from_view(view: dict, timezone_name: str) -> datetime:
+    values = view["state"]["values"]
+    return combine_local_date_time(
+        values["date"]["value"]["selected_date"],
+        values["time"]["value"]["selected_time"],
+        timezone_name,
+    )
+
+
+def _duration_from_view(view: dict) -> int:
+    return int(view["state"]["values"]["duration"]["value"]["value"])
 
 
 def _is_https_url(value: str) -> bool:

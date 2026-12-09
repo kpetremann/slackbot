@@ -19,6 +19,7 @@ class CalendarReply:
     meeting_id: str
     attendee_email: str
     response: str
+    sequence: int = 0
 
 
 def parse_calendar_replies(raw_message: bytes) -> list[CalendarReply]:
@@ -68,6 +69,7 @@ def _parse_icalendar(content: str) -> list[CalendarReply]:
     results: list[CalendarReply] = []
     inside_event = False
     uid: str | None = None
+    sequence = 0
     attendees: list[tuple[str, str]] = []
 
     def flush_event() -> None:
@@ -75,12 +77,12 @@ def _parse_icalendar(content: str) -> list[CalendarReply]:
             return
         meeting_id = uid.split("@", 1)[0]
         for email, status in attendees:
-            results.append(CalendarReply(meeting_id, email, status))
+            results.append(CalendarReply(meeting_id, email, status, sequence))
 
     for line in unfolded:
         upper = line.upper()
         if upper == "BEGIN:VEVENT":
-            inside_event, uid, attendees = True, None, []
+            inside_event, uid, sequence, attendees = True, None, 0, []
         elif upper == "END:VEVENT" and inside_event:
             flush_event()
             inside_event = False
@@ -90,6 +92,8 @@ def _parse_icalendar(content: str) -> list[CalendarReply]:
             key = key_parts[0].upper()
             if key == "UID":
                 uid = value.strip()
+            elif key == "SEQUENCE" and value.strip().isdigit():
+                sequence = int(value.strip())
             elif key == "ATTENDEE":
                 partstat = next(
                     (

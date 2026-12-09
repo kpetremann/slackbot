@@ -12,6 +12,15 @@ A small Slack app for organizing Premday usergroup meetings.
 - The bot emails calendar invitations to channel members through SMTP.
 - The bot posts a meeting message with the Proton Meet link, Canvas link, and a
   `Receive invitation` button for newcomers.
+- The meeting message has a `⋯` menu with `Change date` and `Cancel meeting`. Only the
+  person who scheduled the meeting can use it.
+  - `Change date` updates the date, time, and duration. Everyone invited gets an updated
+    calendar invitation, and RSVP counts restart from zero. Replies to the old date are
+    ignored.
+  - `Cancel meeting` asks for confirmation. Then everyone invited gets a calendar
+    cancellation, and the message shows the meeting as cancelled with no buttons.
+  - Both post a reply in the message thread, also sent to the channel, and update the
+    meeting's heading in the Canvas.
 - Meetings are persisted in SQLite so button clicks still work after process restarts.
 - RSVP replies to calendar invitations are accepted through an LMTP listener
   and update the meeting message with Going, Maybe, and Can't go counts.
