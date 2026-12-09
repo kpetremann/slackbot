@@ -132,6 +132,19 @@ class MeetingStore:
             ).fetchone()
         return _row_to_meeting(row) if row else None
 
+    def posted_since(self, since_ts: float) -> list[Meeting]:
+        """Meetings whose Slack message was posted at or after `since_ts` (epoch seconds)."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM meetings
+                WHERE message_ts IS NOT NULL AND CAST(message_ts AS REAL) >= ?
+                ORDER BY CAST(message_ts AS REAL) DESC
+                """,
+                (since_ts,),
+            ).fetchall()
+        return [_row_to_meeting(row) for row in rows]
+
     def set_message_ts(self, meeting_id: str, message_ts: str) -> Meeting:
         with self._connect() as connection:
             connection.execute(

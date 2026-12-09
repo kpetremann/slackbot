@@ -229,3 +229,27 @@ def test_meeting_message_menu_and_cancelled_layout() -> None:
     assert active_actions["elements"][-1]["action_id"] == MEETING_MENU_ACTION_ID
     assert not any(block["type"] == "actions" for block in cancelled_blocks)
     assert cancelled_blocks[0]["text"]["text"].startswith("Cancelled:")
+
+
+def test_refresh_recent_messages_skips_old_and_unposted(tmp_path) -> None:
+    organizer, store, _, publisher, _ = _organizer(tmp_path)
+    old = Meeting(**{**_meeting().__dict__, "id": "old", "message_ts": "1000000000.000100"})
+    unposted = Meeting(**{**_meeting().__dict__, "id": "unposted", "message_ts": None})
+    store.save(old)
+    store.save(unposted)
+
+    updated = asyncio.run(
+        organizer.refresh_recent_messages(
+            since=datetime(2026, 1, 1, tzinfo=PARIS), delay_seconds=0
+        )
+    )
+    # meeting-1 has message_ts 111.222 (1970) so nothing qualifies at this cutoff
+    assert updated == 0
+
+    updated = asyncio.run(
+        organizer.refresh_recent_messages(since=datetime(1970, 1, 1, tzinfo=PARIS), delay_seconds=0)
+    )
+    assert updated == 2
+    assert {m.id for m in publisher.updates} == {"meeting-1", "old"}
+    # legacy rows with invitation_count 0 fall back to recorded attendees
+    assert next(m for m in publisher.updates if m.id == "meeting-1").invitation_count == 2

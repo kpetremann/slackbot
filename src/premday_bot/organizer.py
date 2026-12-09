@@ -159,6 +159,30 @@ class MeetingOrganizer:
         if not found:
             LOGGER.warning("Canvas heading for meeting %s was not found", meeting.id)
 
+    async def refresh_recent_messages(
+        self, *, since: datetime, delay_seconds: float = 1.2
+    ) -> int:
+        """Re-render the bot's own meeting messages posted since `since` with the current layout.
+
+        Returns the number of messages updated. One failing message never stops the rest.
+        """
+        updated = 0
+        for meeting in self._store.posted_since(since.timestamp()):
+            if meeting.invitation_count == 0:
+                # Rows saved before the count was tracked: fall back to recorded attendees.
+                known = len(self._store.invited_attendees(meeting.id))
+                meeting = meeting.with_invitation_count(known)
+            try:
+                await self._publisher.update_meeting(
+                    meeting, rsvp_counts=self._store.rsvp_counts(meeting.id)
+                )
+            except Exception:
+                LOGGER.exception("Could not refresh Slack message for meeting %s", meeting.id)
+            else:
+                updated += 1
+            await asyncio.sleep(delay_seconds)  # stay under chat.update rate limits
+        return updated
+
     async def send_invitation_to_user(self, *, meeting_id: str, user_id: str) -> None:
         meeting = self._active_meeting(meeting_id)
         email = await self._directory.user_email(user_id)

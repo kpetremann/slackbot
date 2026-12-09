@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parseaddr
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -41,6 +41,8 @@ from premday_bot.slack_views import (
 from premday_bot.storage import MeetingStore
 
 LOGGER = logging.getLogger(__name__)
+
+REFRESH_WINDOW = timedelta(days=183)  # ~6 months; keeps startup refresh bounded
 
 
 @dataclass(frozen=True)
@@ -356,9 +358,20 @@ def run() -> None:
                 on_message=handle_rsvp_message,
             )
             await rsvp_server.start()
+        async def refresh_old_messages() -> None:
+            try:
+                count = await _organizer(runtime, app.client).refresh_recent_messages(
+                    since=datetime.now(UTC) - REFRESH_WINDOW
+                )
+                LOGGER.info("Refreshed %d recent meeting message(s)", count)
+            except Exception:
+                LOGGER.exception("Refreshing recent meeting messages failed")
+
+        refresh_task = asyncio.create_task(refresh_old_messages())  # background: no startup delay
         try:
             await handler.start_async()
         finally:
+            refresh_task.cancel()
             if rsvp_server:
                 await rsvp_server.close()
 
