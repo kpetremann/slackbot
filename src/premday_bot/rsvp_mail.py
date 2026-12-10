@@ -25,7 +25,7 @@ class CalendarReply:
 def parse_calendar_replies(raw_message: bytes) -> list[CalendarReply]:
     message = BytesParser(policy=policy.default).parsebytes(raw_message)
     sender_addresses = {
-        address.lower()
+        _without_plus_tag(address.lower())
         for _, address in getaddresses(message.get_all("From", []))
         if address
     }
@@ -42,9 +42,19 @@ def parse_calendar_replies(raw_message: bytes) -> list[CalendarReply]:
         replies.extend(
             reply
             for reply in _parse_icalendar(str(calendar))
-            if reply.attendee_email in sender_addresses
+            if _without_plus_tag(reply.attendee_email) in sender_addresses
         )
     return replies
+
+
+def _without_plus_tag(address: str) -> str:
+    """Drop a "+tag" suffix so toto+comment@gmail.com matches toto@gmail.com.
+
+    Providers like Gmail reply from the account's main address while the
+    calendar ATTENDEE keeps the plus-addressed one the invitation was sent to.
+    """
+    local, at, domain = address.partition("@")
+    return local.split("+", 1)[0] + at + domain
 
 
 def _parse_icalendar(content: str) -> list[CalendarReply]:

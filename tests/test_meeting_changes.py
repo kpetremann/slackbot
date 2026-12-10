@@ -210,6 +210,34 @@ def test_parse_reply_reads_sequence() -> None:
     assert reply.response == "accepted"
 
 
+def _reply_email(sender: bytes, attendee: bytes) -> bytes:
+    return (
+        b"From: " + sender + b"\r\n"
+        b"To: rsvp@example.com\r\n"
+        b"Content-Type: text/calendar; method=REPLY\r\n"
+        b"\r\n"
+        b"BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\n"
+        b"UID:meeting-1@premday\r\n"
+        b"ATTENDEE;PARTSTAT=ACCEPTED:mailto:" + attendee + b"\r\n"
+        b"END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+
+def test_parse_reply_accepts_plus_addressed_attendee_from_base_address() -> None:
+    raw = _reply_email(b"toto@gmail.com", b"toto+comment@gmail.com")
+
+    [reply] = parse_calendar_replies(raw)
+
+    assert reply.attendee_email == "toto+comment@gmail.com"
+    assert reply.response == "accepted"
+
+
+def test_parse_reply_rejects_attendee_from_other_sender() -> None:
+    raw = _reply_email(b"mallory@gmail.com", b"toto+comment@gmail.com")
+
+    assert parse_calendar_replies(raw) == []
+
+
 def test_store_persists_cancelled_state(tmp_path) -> None:
     store = MeetingStore(tmp_path / "meetings.sqlite3")
     store.save(_meeting().as_cancelled())
